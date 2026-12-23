@@ -308,6 +308,28 @@ pub(crate) trait SseStreamReconnect {
     }
 }
 
+/// Minimum duration a quiet (event-free) reconnected SSE stream must remain
+/// open before a subsequent close or error resets the reconnect retry counter.
+const HEALTHY_STREAM_RESET_DURATION: Duration = Duration::from_secs(1);
+
+fn next_reconnect_interval(
+    retry_policy: &dyn SseRetryPolicy,
+    server_retry_interval: Option<Duration>,
+    next_retry_times: usize,
+) -> Option<Duration> {
+    retry_policy.retry(next_retry_times).map(|interval| {
+        if let Some(server_retry_interval) = server_retry_interval {
+            if next_retry_times == 0 {
+                server_retry_interval
+            } else {
+                server_retry_interval.max(interval)
+            }
+        } else {
+            interval
+        }
+    })
+}
+
 pin_project_lite::pin_project! {
     pub(crate) struct SseAutoReconnectStream<R>
     where R: SseStreamReconnect
@@ -316,6 +338,9 @@ pin_project_lite::pin_project! {
         reconnect_only_after_event_id: bool,
         last_event_id: Option<String>,
         server_retry_interval: Option<Duration>,
+        last_retry_times: usize,
+        connected_at: Option<tokio::time::Instant>,
+        received_event_since_reconnect: bool,
         connector: R,
         #[pin]
         state: SseAutoReconnectStreamState<R::Future>,
@@ -333,6 +358,9 @@ impl<R: SseStreamReconnect> SseAutoReconnectStream<R> {
             reconnect_only_after_event_id: false,
             last_event_id: None,
             server_retry_interval: None,
+            last_retry_times: 0,
+            connected_at: None,
+            received_event_since_reconnect: true,
             connector,
             state: SseAutoReconnectStreamState::Connected { stream },
         }
@@ -348,6 +376,9 @@ impl<R: SseStreamReconnect> SseAutoReconnectStream<R> {
             reconnect_only_after_event_id: true,
             last_event_id: None,
             server_retry_interval: None,
+            last_retry_times: 0,
+            connected_at: None,
+            received_event_since_reconnect: true,
             connector,
             state: SseAutoReconnectStreamState::Connected { stream },
         }
@@ -362,6 +393,9 @@ impl<E: std::error::Error + Send> SseAutoReconnectStream<NeverReconnect<E>> {
             reconnect_only_after_event_id: false,
             last_event_id: None,
             server_retry_interval: None,
+            last_retry_times: 0,
+            connected_at: None,
+            received_event_since_reconnect: true,
             connector: NeverReconnect {
                 error: Some(error_when_reconnect),
             },
@@ -409,6 +443,8 @@ where
                 SseAutoReconnectStreamStateProj::Connected { stream } => {
                     match ready!(stream.poll_next(cx)) {
                         Some(Ok(sse)) => {
+                            *this.received_event_since_reconnect = true;
+                            *this.last_retry_times = 0;
                             if let Some(new_server_retry) = sse.retry {
                                 *this.server_retry_interval =
                                     Some(Duration::from_millis(new_server_retry));
@@ -463,21 +499,32 @@ where
                             }
                             this.connector
                                 .handle_stream_error(&e, this.last_event_id.as_deref());
-                            let interval = this
-                                .retry_policy
-                                .retry(0)
-                                .map(|interval| this.server_retry_interval.unwrap_or(interval));
+                            let healthy = *this.received_event_since_reconnect
+                                || this.connected_at.is_some_and(|at| {
+                                    at.elapsed() >= HEALTHY_STREAM_RESET_DURATION
+                                });
+                            let next_retry_times = if healthy {
+                                0
+                            } else {
+                                *this.last_retry_times + 1
+                            };
+                            let interval = next_reconnect_interval(
+                                this.retry_policy.as_ref(),
+                                *this.server_retry_interval,
+                                next_retry_times,
+                            );
                             if let Some(interval) = interval {
                                 tracing::debug!(
                                     ?interval,
+                                    retry_times = next_retry_times,
                                     "sse stream errored, waiting before reconnecting"
                                 );
                                 SseAutoReconnectStreamState::WaitingNextRetry {
                                     sleep: tokio::time::sleep(interval),
-                                    retry_times: 0,
+                                    retry_times: next_retry_times,
                                 }
                             } else {
-                                tracing::debug!("sse stream errored, no reconnect policy");
+                                tracing::debug!("sse stream errored, max retry times reached");
                                 this.state.set(SseAutoReconnectStreamState::Terminated);
                                 return Poll::Ready(
                                     this.connector.map_fatal_stream_error(e).map(Err),
@@ -494,22 +541,33 @@ where
                             }
                             // Per SEP-1699, a graceful stream close is
                             // reconnectable.  If the server sent a `retry` field
-                            // we MUST wait that long before reconnecting.
-                            let interval = this
-                                .retry_policy
-                                .retry(0)
-                                .map(|interval| this.server_retry_interval.unwrap_or(interval));
+                            // we MUST wait at least that long before reconnecting.
+                            let healthy = *this.received_event_since_reconnect
+                                || this.connected_at.is_some_and(|at| {
+                                    at.elapsed() >= HEALTHY_STREAM_RESET_DURATION
+                                });
+                            let next_retry_times = if healthy {
+                                0
+                            } else {
+                                *this.last_retry_times + 1
+                            };
+                            let interval = next_reconnect_interval(
+                                this.retry_policy.as_ref(),
+                                *this.server_retry_interval,
+                                next_retry_times,
+                            );
                             if let Some(interval) = interval {
                                 tracing::debug!(
                                     ?interval,
+                                    retry_times = next_retry_times,
                                     "sse stream ended gracefully, reconnecting"
                                 );
                                 SseAutoReconnectStreamState::WaitingNextRetry {
                                     sleep: tokio::time::sleep(interval),
-                                    retry_times: 0,
+                                    retry_times: next_retry_times,
                                 }
                             } else {
-                                tracing::debug!("sse stream terminated, no reconnect policy");
+                                tracing::debug!("sse stream terminated, max retry times reached");
                                 this.state.set(SseAutoReconnectStreamState::Terminated);
                                 return Poll::Ready(None);
                             }
@@ -523,6 +581,9 @@ where
                     let retry_result = ready!(retrying.poll(cx));
                     match retry_result {
                         Ok(new_stream) => {
+                            *this.last_retry_times = *retry_times;
+                            *this.connected_at = Some(tokio::time::Instant::now());
+                            *this.received_event_since_reconnect = false;
                             SseAutoReconnectStreamState::Connected { stream: new_stream }
                         }
                         Err(e) => {
@@ -534,13 +595,11 @@ where
                                 return Poll::Ready(Some(Err(e)));
                             }
                             *retry_times += 1;
-                            if let Some(interval) = this.retry_policy.retry(*retry_times) {
-                                let interval = this
-                                    .server_retry_interval
-                                    .map(|server_retry_interval| {
-                                        server_retry_interval.max(interval)
-                                    })
-                                    .unwrap_or(interval);
+                            if let Some(interval) = next_reconnect_interval(
+                                this.retry_policy.as_ref(),
+                                *this.server_retry_interval,
+                                *retry_times,
+                            ) {
                                 let sleep = tokio::time::sleep(interval);
                                 SseAutoReconnectStreamState::WaitingNextRetry {
                                     sleep,
@@ -1071,5 +1130,281 @@ mod tests {
         assert!(stream.next().await.is_none());
         assert_eq!(polls.load(Ordering::Relaxed), 1);
         assert_eq!(attempts.load(Ordering::Relaxed), 0);
+    }
+
+    struct EmptyReconnect {
+        reconnects: Arc<std::sync::Mutex<Vec<tokio::time::Instant>>>,
+    }
+
+    impl SseStreamReconnect for EmptyReconnect {
+        type Error = TestReconnectError;
+        type Future = futures::future::Ready<Result<BoxedSseResponse, Self::Error>>;
+
+        fn retry_connection(&mut self, _last_event_id: Option<&str>) -> Self::Future {
+            self.reconnects
+                .lock()
+                .unwrap()
+                .push(tokio::time::Instant::now());
+            futures::future::ready(Ok(futures::stream::empty().boxed()))
+        }
+
+        fn map_fatal_stream_error(&mut self, error: SseError) -> Option<Self::Error> {
+            Some(TestReconnectError::Sse(error))
+        }
+    }
+
+    struct ImmediateErrorReconnect {
+        reconnects: Arc<std::sync::Mutex<Vec<tokio::time::Instant>>>,
+    }
+
+    impl SseStreamReconnect for ImmediateErrorReconnect {
+        type Error = TestReconnectError;
+        type Future = futures::future::Ready<Result<BoxedSseResponse, Self::Error>>;
+
+        fn retry_connection(&mut self, _last_event_id: Option<&str>) -> Self::Future {
+            self.reconnects
+                .lock()
+                .unwrap()
+                .push(tokio::time::Instant::now());
+            let source = futures::stream::iter([Err::<Bytes, _>(std::io::Error::new(
+                std::io::ErrorKind::ConnectionReset,
+                "connection reset",
+            ))]);
+            futures::future::ready(Ok(bounded_sse_stream(source, 1024)))
+        }
+
+        fn map_fatal_stream_error(&mut self, error: SseError) -> Option<Self::Error> {
+            Some(TestReconnectError::Sse(error))
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn empty_immediate_reconnects_preserve_retry_counter_and_terminate() {
+        let reconnects = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let policy = Arc::new(ExponentialBackoff {
+            max_times: Some(3),
+            base_duration: Duration::from_millis(100),
+            max_delay: None,
+        });
+        let stream = SseAutoReconnectStream::new(
+            futures::stream::empty().boxed(),
+            EmptyReconnect {
+                reconnects: reconnects.clone(),
+            },
+            policy,
+        );
+        let mut stream = std::pin::pin!(stream);
+        let start = tokio::time::Instant::now();
+
+        let outcome = tokio::time::timeout(Duration::from_secs(10), stream.next()).await;
+        assert!(
+            outcome.is_ok(),
+            "empty immediate reconnects looped past max_times=3 (attempts={})",
+            reconnects.lock().unwrap().len()
+        );
+        assert!(outcome.unwrap().is_none());
+
+        let offsets: Vec<_> = reconnects
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|at| *at - start)
+            .collect();
+        assert_eq!(
+            offsets,
+            [100, 300, 700].map(Duration::from_millis),
+            "expected 3 reconnect attempts with exponential delays 100ms, 200ms, 400ms"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn immediate_error_on_reconnected_stream_preserves_retry_counter_and_terminate() {
+        let reconnects = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let policy = Arc::new(ExponentialBackoff {
+            max_times: Some(3),
+            base_duration: Duration::from_millis(100),
+            max_delay: None,
+        });
+        let source = futures::stream::iter([Err::<Bytes, _>(std::io::Error::new(
+            std::io::ErrorKind::ConnectionReset,
+            "connection reset",
+        ))]);
+        let stream = SseAutoReconnectStream::new(
+            bounded_sse_stream(source, 1024),
+            ImmediateErrorReconnect {
+                reconnects: reconnects.clone(),
+            },
+            policy,
+        );
+        let mut stream = std::pin::pin!(stream);
+        let start = tokio::time::Instant::now();
+
+        let outcome = tokio::time::timeout(Duration::from_secs(10), stream.next()).await;
+        assert!(
+            outcome.is_ok(),
+            "immediate error reconnects looped past max_times=3 (attempts={})",
+            reconnects.lock().unwrap().len()
+        );
+        assert!(matches!(
+            outcome.unwrap(),
+            Some(Err(TestReconnectError::Sse(_)))
+        ));
+
+        let offsets: Vec<_> = reconnects
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|at| *at - start)
+            .collect();
+        assert_eq!(
+            offsets,
+            [100, 300, 700].map(Duration::from_millis),
+            "expected 3 reconnect attempts with exponential delays 100ms, 200ms, 400ms"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn quiet_healthy_reconnect_resets_retry_counter() {
+        struct ScriptedReconnect {
+            step: usize,
+            reconnects: Arc<std::sync::Mutex<Vec<tokio::time::Instant>>>,
+        }
+        impl SseStreamReconnect for ScriptedReconnect {
+            type Error = TestReconnectError;
+            type Future = futures::future::Ready<Result<BoxedSseResponse, Self::Error>>;
+
+            fn retry_connection(&mut self, _last_event_id: Option<&str>) -> Self::Future {
+                self.reconnects
+                    .lock()
+                    .unwrap()
+                    .push(tokio::time::Instant::now());
+                self.step += 1;
+                match self.step {
+                    // Attempt 1: transport error -> retry_times advances to 1 (next delay 200ms).
+                    1 => futures::future::ready(Err(TestReconnectError::Reconnect)),
+                    // Attempt 2: quiet GET stream stays open 1500ms (>= 1s) then closes cleanly.
+                    2 => {
+                        let sleep = Box::pin(tokio::time::sleep(Duration::from_millis(1500)));
+                        let quiet = futures::stream::once(async move {
+                            sleep.await;
+                        })
+                        .filter_map(|()| async { None })
+                        .boxed();
+                        futures::future::ready(Ok(quiet))
+                    }
+                    // Attempt 3: deliver a notification so the test finishes cleanly.
+                    _ => {
+                        let sse = Sse::default().data(
+                            r#"{"jsonrpc":"2.0","method":"notifications/tools/list_changed"}"#,
+                        );
+                        futures::future::ready(Ok(futures::stream::iter([Ok(sse)]).boxed()))
+                    }
+                }
+            }
+
+            fn map_fatal_stream_error(&mut self, error: SseError) -> Option<Self::Error> {
+                Some(TestReconnectError::Sse(error))
+            }
+        }
+
+        let reconnects = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let policy = Arc::new(ExponentialBackoff {
+            max_times: Some(3),
+            base_duration: Duration::from_millis(100),
+            max_delay: None,
+        });
+        let stream = SseAutoReconnectStream::new(
+            futures::stream::empty().boxed(),
+            ScriptedReconnect {
+                step: 0,
+                reconnects: reconnects.clone(),
+            },
+            policy,
+        );
+        let mut stream = std::pin::pin!(stream);
+        let start = tokio::time::Instant::now();
+
+        assert!(matches!(stream.next().await, Some(Ok(_))));
+
+        let offsets: Vec<_> = reconnects
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|at| *at - start)
+            .collect();
+        // Attempt 1 @ 100ms (Err), Attempt 2 @ 300ms (+200ms, quiet 1500ms -> close @ 1800ms),
+        // Attempt 3 @ 1900ms (+100ms, counter reset back to base_duration!).
+        assert_eq!(
+            offsets,
+            [100, 300, 1900].map(Duration::from_millis),
+            "quiet healthy stream open >= 1s should reset retry counter to base_duration"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn event_on_reconnected_stream_resets_retry_counter() {
+        struct EventThenCloseReconnect {
+            step: usize,
+            reconnects: Arc<std::sync::Mutex<Vec<tokio::time::Instant>>>,
+        }
+        impl SseStreamReconnect for EventThenCloseReconnect {
+            type Error = TestReconnectError;
+            type Future = futures::future::Ready<Result<BoxedSseResponse, Self::Error>>;
+
+            fn retry_connection(&mut self, _last_event_id: Option<&str>) -> Self::Future {
+                self.reconnects
+                    .lock()
+                    .unwrap()
+                    .push(tokio::time::Instant::now());
+                self.step += 1;
+                match self.step {
+                    1 => futures::future::ready(Err(TestReconnectError::Reconnect)),
+                    _ => {
+                        let sse = Sse::default().data(
+                            r#"{"jsonrpc":"2.0","method":"notifications/tools/list_changed"}"#,
+                        );
+                        futures::future::ready(Ok(futures::stream::iter([Ok(sse)]).boxed()))
+                    }
+                }
+            }
+
+            fn map_fatal_stream_error(&mut self, error: SseError) -> Option<Self::Error> {
+                Some(TestReconnectError::Sse(error))
+            }
+        }
+
+        let reconnects = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let policy = Arc::new(ExponentialBackoff {
+            max_times: Some(3),
+            base_duration: Duration::from_millis(100),
+            max_delay: None,
+        });
+        let stream = SseAutoReconnectStream::new(
+            futures::stream::empty().boxed(),
+            EventThenCloseReconnect {
+                step: 0,
+                reconnects: reconnects.clone(),
+            },
+            policy,
+        );
+        let mut stream = std::pin::pin!(stream);
+        let start = tokio::time::Instant::now();
+
+        assert!(matches!(stream.next().await, Some(Ok(_))));
+        assert!(matches!(stream.next().await, Some(Ok(_))));
+
+        let offsets: Vec<_> = reconnects
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|at| *at - start)
+            .collect();
+        // Attempt 1 @ 100ms (Err), Attempt 2 @ 300ms (yields event + closes),
+        // Attempt 3 @ 400ms (+100ms reset, not +400ms).
+        assert_eq!(
+            offsets,
+            [100, 300, 400].map(Duration::from_millis),
+            "receiving an event should reset retry counter to base_duration"
+        );
     }
 }
